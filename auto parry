@@ -1,4 +1,4 @@
--- Advanced Auto Parry System (10s Block Test + Mini Mode + Draggable GUI)
+-- Advanced Auto Parry System (Direct Block Button + M1/M2 Detection)
 
 task.spawn(function()
 	local Players = game:GetService("Players")
@@ -22,18 +22,21 @@ task.spawn(function()
 		AutoParryEnabled = true,
 		CircleVisible = true,
 		DetectionRadius = 18,
-		ParryCooldown = 0.45,
-		ParryTiming = 0.06,
-		AttackHoldDuration = 0.35,
+		ParryCooldown = 0.40,
+		ParryTiming = 0.05,
+		BlockHoldDuration = 0.35,
 		FacingDotThreshold = 0.35,
 		CircleColor = Color3.fromRGB(0, 210, 255),
 		CircleTransparency = 0.78,
 
-		BlockKeywords = { "blok", "block", "parry", "deflect", "guard", "counter" },
+		-- Keyword tombol blok di UI
+		BlockKeywords = { "blok", "block", "parry", "deflect", "guard" },
 		IgnoreGuiNames = { "inputblocker", "blocker", "overlay", "hitbox" },
-		AttackKeywords = {
-			"attack", "slash", "swing", "punch", "strike",
-			"hit", "kick", "combo", "light", "heavy", "tinju", "pukul", "m1", "m2"
+
+		-- Keyword serangan M1, M2, dan serangan umum
+		M1M2Keywords = {
+			"m1", "m2", "lmb", "rmb", "light", "heavy",
+			"attack", "slash", "swing", "punch", "strike", "combo", "hit", "tinju", "pukul"
 		},
 		KnownAttackAnimationIds = {},
 	}
@@ -45,9 +48,9 @@ task.spawn(function()
 		{ name = "Violet", color = Color3.fromRGB(168, 85, 247) },
 	}
 
-	local ParryAnalyzer = {
-		Discovered = {},
-		ActiveMethodName = "None",
+	local BlockFinder = {
+		Buttons = {},
+		ActiveLabel = "None",
 		LastError = "",
 	}
 
@@ -92,167 +95,113 @@ task.spawn(function()
 		return false
 	end
 
-	local function scanParryTargets()
-		table.clear(ParryAnalyzer.Discovered)
+	local function getButtonDisplayText(button)
+		if button:IsA("TextButton") and button.Text ~= "" then
+			return button.Text
+		end
+		for _, desc in ipairs(button:GetDescendants()) do
+			if desc:IsA("TextLabel") and desc.Text ~= "" then
+				return desc.Text
+			end
+		end
+		return ""
+	end
 
+	-- Memindai tombol blok di UI game (mengabaikan GUI milik script ini dan InputBlocker)
+	local function scanBlockButtons()
+		table.clear(BlockFinder.Buttons)
 		local guiRoot = getGuiRoot()
-		if guiRoot then
-			for _, desc in ipairs(guiRoot:GetDescendants()) do
-				if desc:FindFirstAncestor("AdvancedAutoParryGUI") == nil
-					and (desc:IsA("ImageButton") or desc:IsA("TextButton")) then
-					local btnText = desc:IsA("TextButton") and desc.Text or ""
-					local isIgnored = hasAnyKeyword(desc.Name, Config.IgnoreGuiNames) or hasAnyKeyword(btnText, Config.IgnoreGuiNames)
-					local isBlockMatch = hasAnyKeyword(desc.Name, Config.BlockKeywords) or hasAnyKeyword(btnText, Config.BlockKeywords)
-
-					if isBlockMatch and not isIgnored then
-						local labelText = btnText ~= "" and (desc.Name .. "[" .. btnText .. "]") or desc.Name
-						table.insert(ParryAnalyzer.Discovered, {
-							kind = "GuiButton",
-							instance = desc,
-							label = "GUI:" .. labelText,
-						})
-					end
-				end
-			end
+		if not guiRoot then
+			BlockFinder.ActiveLabel = "NoGuiRoot"
+			return 0
 		end
 
-		local roots = { ReplicatedStorage }
-		if LocalPlayer.Character then
-			table.insert(roots, LocalPlayer.Character)
-		end
+		for _, desc in ipairs(guiRoot:GetDescendants()) do
+			if desc:FindFirstAncestor("AdvancedAutoParryGUI") == nil
+				and (desc:IsA("ImageButton") or desc:IsA("TextButton")) then
+				local btnText = getButtonDisplayText(desc)
+				local ignored = hasAnyKeyword(desc.Name, Config.IgnoreGuiNames) or hasAnyKeyword(btnText, Config.IgnoreGuiNames)
+				local matched = hasAnyKeyword(desc.Name, Config.BlockKeywords) or hasAnyKeyword(btnText, Config.BlockKeywords)
 
-		for _, root in ipairs(roots) do
-			for _, desc in ipairs(root:GetDescendants()) do
-				if desc:IsA("RemoteEvent") and hasAnyKeyword(desc.Name, Config.BlockKeywords) then
-					table.insert(ParryAnalyzer.Discovered, {
-						kind = "RemoteEvent",
-						instance = desc,
-						label = "Remote:" .. desc.Name,
-					})
-				elseif desc:IsA("BindableEvent") and hasAnyKeyword(desc.Name, Config.BlockKeywords) then
-					table.insert(ParryAnalyzer.Discovered, {
-						kind = "BindableEvent",
-						instance = desc,
-						label = "Bindable:" .. desc.Name,
+				if matched and not ignored then
+					local tag = btnText ~= "" and (desc.Name .. "[" .. btnText .. "]") or desc.Name
+					table.insert(BlockFinder.Buttons, {
+						button = desc,
+						label = tag,
 					})
 				end
 			end
 		end
 
-		if #ParryAnalyzer.Discovered > 0 then
-			ParryAnalyzer.ActiveMethodName = ParryAnalyzer.Discovered[1].label
+		if #BlockFinder.Buttons > 0 then
+			BlockFinder.ActiveLabel = BlockFinder.Buttons[1].label
 		else
-			ParryAnalyzer.ActiveMethodName = "NoneFound"
-		end
-		return #ParryAnalyzer.Discovered
-	end
-
-	local function fireGuiButton(button, isPress)
-		local ok, err = pcall(function()
-			if type(getconnections) == "function" then
-				if isPress then
-					for _, conn in ipairs(getconnections(button.MouseButton1Down)) do
-						conn:Fire()
-					end
-					for _, conn in ipairs(getconnections(button.Activated)) do
-						conn:Fire()
-					end
-					for _, conn in ipairs(getconnections(button.MouseButton1Click)) do
-						conn:Fire()
-					end
-				else
-					for _, conn in ipairs(getconnections(button.MouseButton1Up)) do
-						conn:Fire()
-					end
-				end
-			end
-		end)
-		return ok, err
-	end
-
-	local CombatBridge = {}
-
-	-- Mengembalikan: (anySuccess, errorMessage)
-	function CombatBridge.SetBlocking(active)
-		if #ParryAnalyzer.Discovered == 0 then
-			scanParryTargets()
+			BlockFinder.ActiveLabel = "BlockNotFound"
 		end
 
-		local anySuccess = false
+		return #BlockFinder.Buttons
+	end
+
+	-- Menekan atau melepas tombol blok secara langsung
+	local function pressBlockButton(isPress)
+		if #BlockFinder.Buttons == 0 then
+			scanBlockButtons()
+		end
+
+		local anyOk = false
 		local lastErr = nil
 
-		for _, item in ipairs(ParryAnalyzer.Discovered) do
-			if item.kind == "GuiButton" then
-				if item.instance and item.instance.Parent then
-					local ok, err = fireGuiButton(item.instance, active)
-					if ok then
-						anySuccess = true
-						ParryAnalyzer.ActiveMethodName = item.label
-					else
-						lastErr = tostring(err)
+		for _, entry in ipairs(BlockFinder.Buttons) do
+			local btn = entry.button
+			if btn and btn.Parent then
+				local ok, err = pcall(function()
+					if type(getconnections) == "function" then
+						if isPress then
+							for _, conn in ipairs(getconnections(btn.InputBegan)) do
+								pcall(function() conn:Fire() end)
+							end
+							for _, conn in ipairs(getconnections(btn.MouseButton1Down)) do
+								pcall(function() conn:Fire() end)
+							end
+							for _, conn in ipairs(getconnections(btn.Activated)) do
+								pcall(function() conn:Fire() end)
+							end
+							for _, conn in ipairs(getconnections(btn.MouseButton1Click)) do
+								pcall(function() conn:Fire() end)
+							end
+						else
+							for _, conn in ipairs(getconnections(btn.InputEnded)) do
+								pcall(function() conn:Fire() end)
+							end
+							for _, conn in ipairs(getconnections(btn.MouseButton1Up)) do
+								pcall(function() conn:Fire() end)
+							end
+						end
 					end
-				else
-					lastErr = "Tombol GUI terputus dari parent"
-				end
-			elseif item.kind == "RemoteEvent" and active then
-				local ok, err = pcall(function()
-					item.instance:FireServer(true)
-					item.instance:FireServer()
 				end)
+
 				if ok then
-					anySuccess = true
-					ParryAnalyzer.ActiveMethodName = item.label
+					anyOk = true
+					BlockFinder.ActiveLabel = entry.label
 				else
 					lastErr = tostring(err)
 				end
-			elseif item.kind == "BindableEvent" and active then
-				local ok, err = pcall(function()
-					item.instance:Fire(true)
-					item.instance:Fire()
-				end)
-				if ok then
-					anySuccess = true
-					ParryAnalyzer.ActiveMethodName = item.label
-				else
-					lastErr = tostring(err)
-				end
+			else
+				lastErr = "Tombol blok tidak ada di parent"
 			end
 		end
 
-		local char = LocalPlayer.Character
-		if char then
-			pcall(function()
-				char:SetAttribute("AutoParryBlocking", active)
-			end)
+		if #BlockFinder.Buttons == 0 then
+			lastErr = "Tombol blok tidak ditemukan"
 		end
 
-		if #ParryAnalyzer.Discovered == 0 then
-			lastErr = "Tidak ada target blok/parry ditemukan"
-		end
-
-		ParryAnalyzer.LastError = lastErr or ""
-		return anySuccess, lastErr
-	end
-
-	function CombatBridge.IsExternalAttackSignal(character)
-		for _, attrName in ipairs({ "IsAttacking", "Attacking", "Swing", "Swinging", "Attack", "Blocking", "Punching" }) do
-			if character:GetAttribute(attrName) == true then
-				return true
-			end
-		end
-		for _, desc in ipairs(character:GetChildren()) do
-			if (desc:IsA("BoolValue") or desc:IsA("StringValue")) and hasAnyKeyword(desc.Name, Config.AttackKeywords) then
-				if desc:IsA("BoolValue") and desc.Value == true then
-					return true
-				end
-			end
-		end
-		return false
+		BlockFinder.LastError = lastErr or ""
+		return anyOk, lastErr
 	end
 
 	local State = {
 		CurrentState = "IDLE",
-		IsBlocking = false,
+		IsHoldingBlock = false,
 		LastParryTime = 0,
 		TargetsInZone = {},
 		HandledAttacks = {},
@@ -282,9 +231,9 @@ task.spawn(function()
 		return char, hrp, hum
 	end
 
-	local function collectEnemyCandidates(myChar)
+	local function collectOtherPlayers(myChar)
 		local list = {}
-		local seenModels = {}
+		local seen = {}
 
 		for _, plr in ipairs(Players:GetPlayers()) do
 			if plr ~= LocalPlayer and plr.Character then
@@ -292,7 +241,7 @@ task.spawn(function()
 				local hrp = c:FindFirstChild("HumanoidRootPart")
 				local hum = c:FindFirstChildOfClass("Humanoid")
 				if hrp and hrp:IsA("BasePart") and hum and hum.Health > 0 then
-					seenModels[c] = true
+					seen[c] = true
 					table.insert(list, {
 						id = tostring(plr.UserId),
 						name = plr.DisplayName,
@@ -304,12 +253,13 @@ task.spawn(function()
 			end
 		end
 
+		-- Sertakan model ber-Humanoid di Workspace (misalnya dummy/NPC latihan)
 		for _, obj in ipairs(Workspace:GetDescendants()) do
-			if obj:IsA("Model") and obj ~= myChar and not seenModels[obj] then
+			if obj:IsA("Model") and obj ~= myChar and not seen[obj] then
 				local hum = obj:FindFirstChildOfClass("Humanoid")
 				local hrp = obj:FindFirstChild("HumanoidRootPart")
 				if hum and hum.Health > 0 and hrp and hrp:IsA("BasePart") then
-					seenModels[obj] = true
+					seen[obj] = true
 					table.insert(list, {
 						id = obj:GetDebugId(),
 						name = obj.Name,
@@ -322,6 +272,119 @@ task.spawn(function()
 		end
 
 		return list
+	end
+
+	-- Deteksi serangan M1 / M2 dari animasi yang sedang berjalan
+	local function detectM1M2Animation(humanoid)
+		local animator = humanoid:FindFirstChildOfClass("Animator")
+		if not animator then
+			return false, nil
+		end
+
+		for _, track in ipairs(animator:GetPlayingTracks()) do
+			if track.IsPlaying then
+				local anim = track.Animation
+				local animId = anim and anim.AnimationId or ""
+
+				for _, knownId in ipairs(Config.KnownAttackAnimationIds) do
+					if animId == knownId then
+						return true, "AnimID:" .. animId
+					end
+				end
+
+				if hasAnyKeyword(track.Name, Config.M1M2Keywords) then
+					return true, "Anim:" .. track.Name
+				end
+			end
+		end
+
+		return false, nil
+	end
+
+	-- Deteksi sinyal serangan M1 / M2 dari attribute atau value di karakter / ReplicatedStorage
+	local function detectM1M2Signal(character)
+		for attrName, attrVal in pairs(character:GetAttributes()) do
+			if attrVal == true and hasAnyKeyword(attrName, Config.M1M2Keywords) then
+				return true, "Attr:" .. attrName
+			end
+		end
+
+		for _, child in ipairs(character:GetChildren()) do
+			if (child:IsA("BoolValue") or child:IsA("StringValue")) and hasAnyKeyword(child.Name, Config.M1M2Keywords) then
+				if child:IsA("BoolValue") and child.Value == true then
+					return true, "Val:" .. child.Name
+				elseif child:IsA("StringValue") and hasAnyKeyword(child.Value, Config.M1M2Keywords) then
+					return true, "Str:" .. child.Value
+				end
+			end
+		end
+
+		local remFolder = ReplicatedStorage:FindFirstChild("Remotes") or ReplicatedStorage
+		for _, desc in ipairs(remFolder:GetDescendants()) do
+			if (desc:IsA("RemoteEvent") or desc:IsA("BindableEvent")) and hasAnyKeyword(desc.Name, { "m1", "m2", "attack", "combat" }) then
+				if desc:GetAttribute(character.Name) == true then
+					return true, "Ev:" .. desc.Name
+				end
+			end
+		end
+
+		return false, nil
+	end
+
+	local function isFacingUs(attackerRoot, myRoot)
+		local toUs = myRoot.Position - attackerRoot.Position
+		local flatToUs = Vector3.new(toUs.X, 0, toUs.Z)
+		if flatToUs.Magnitude < 0.01 then
+			return true
+		end
+		local fwd = attackerRoot.CFrame.LookVector
+		local flatFwd = Vector3.new(fwd.X, 0, fwd.Z)
+		if flatFwd.Magnitude < 0.01 then
+			return false
+		end
+		return flatFwd.Unit:Dot(flatToUs.Unit) >= Config.FacingDotThreshold
+	end
+
+	local function releaseBlock()
+		if State.IsHoldingBlock then
+			State.IsHoldingBlock = false
+			pressBlockButton(false)
+		end
+	end
+
+	local function triggerAutoParry(targetId, attackTag)
+		local now = os.clock()
+		if not Config.AutoParryEnabled then
+			return
+		end
+		if (now - State.LastParryTime) < Config.ParryCooldown then
+			return
+		end
+
+		local key = targetId .. ":" .. attackTag
+		if State.HandledAttacks[key] and (now - State.HandledAttacks[key]) < 0.60 then
+			return
+		end
+
+		State.HandledAttacks[key] = now
+		State.LastParryTime = now
+		State.CurrentState = "ATTACK DETECTED"
+
+		task.delay(Config.ParryTiming, function()
+			if not Config.AutoParryEnabled then
+				return
+			end
+			State.CurrentState = "PARRYING"
+			State.IsHoldingBlock = true
+			pressBlockButton(true)
+
+			task.delay(Config.BlockHoldDuration, function()
+				releaseBlock()
+				if State.CurrentState == "PARRYING" then
+					State.CurrentState = next(State.TargetsInZone) ~= nil and "DETECTING" or "IDLE"
+				end
+			end)
+		end)
 	end
 
 	local CircleVisual = {}
@@ -379,125 +442,47 @@ task.spawn(function()
 		circlePart.CFrame = CFrame.new(pos) * CFrame.Angles(0, 0, math.rad(90))
 	end
 
-	local function isAttackAnim(humanoid)
-		local animator = humanoid:FindFirstChildOfClass("Animator")
-		if not animator then
-			return false, nil
-		end
-		for _, track in ipairs(animator:GetPlayingTracks()) do
-			if track.IsPlaying then
-				local anim = track.Animation
-				local animId = anim and anim.AnimationId or ""
-				for _, knownId in ipairs(Config.KnownAttackAnimationIds) do
-					if animId == knownId then
-						return true, track.Name .. "_" .. animId
-					end
-				end
-				if hasAnyKeyword(track.Name, Config.AttackKeywords) then
-					return true, track.Name .. "_" .. string.format("%.2f", track.Length)
-				end
-			end
-		end
-		return false, nil
-	end
-
-	local function isFacingUs(attackerRoot, myRoot)
-		local toUs = myRoot.Position - attackerRoot.Position
-		local flatToUs = Vector3.new(toUs.X, 0, toUs.Z)
-		if flatToUs.Magnitude < 0.01 then
-			return true
-		end
-		local fwd = attackerRoot.CFrame.LookVector
-		local flatFwd = Vector3.new(fwd.X, 0, fwd.Z)
-		if flatFwd.Magnitude < 0.01 then
-			return false
-		end
-		return flatFwd.Unit:Dot(flatToUs.Unit) >= Config.FacingDotThreshold
-	end
-
-	local function releaseBlock()
-		if State.IsBlocking then
-			State.IsBlocking = false
-			CombatBridge.SetBlocking(false)
-		end
-	end
-
-	local function triggerParry(targetId, sig)
-		local now = os.clock()
-		if not Config.AutoParryEnabled then
-			return
-		end
-		if (now - State.LastParryTime) < Config.ParryCooldown then
-			return
-		end
-		local key = targetId .. ":" .. sig
-		if State.HandledAttacks[key] and (now - State.HandledAttacks[key]) < 0.65 then
-			return
-		end
-		State.HandledAttacks[key] = now
-		State.LastParryTime = now
-		State.CurrentState = "ATTACK DETECTED"
-
-		task.delay(Config.ParryTiming, function()
-			if not Config.AutoParryEnabled then
-				return
-			end
-			State.CurrentState = "PARRYING"
-			State.IsBlocking = true
-			CombatBridge.SetBlocking(true)
-
-			task.delay(Config.AttackHoldDuration, function()
-				releaseBlock()
-				if State.CurrentState == "PARRYING" then
-					State.CurrentState = next(State.TargetsInZone) ~= nil and "DETECTING" or "IDLE"
-				end
-			end)
-		end)
-	end
-
 	local UI = {}
 	local refreshGUI = nil
 
-	-- Menjalankan test tekan blok secepatnya selama 10 detik untuk mengecek apakah blok bisa ditekan atau error
 	local function runTenSecondBlockTest()
 		if TestState.Running then
 			return
 		end
-		scanParryTargets()
+		scanBlockButtons()
 		TestState.Running = true
 		TestState.EndTime = os.clock() + 10
 		TestState.Attempts = 0
 		TestState.SuccessCount = 0
 		TestState.ErrorCount = 0
-		ParryAnalyzer.LastError = ""
+		BlockFinder.LastError = ""
 
 		if refreshGUI then
 			refreshGUI()
 		end
 
 		task.spawn(function()
-			local toggle = true
+			local press = true
 			while TestState.Running and os.clock() < TestState.EndTime do
 				TestState.Attempts += 1
-				local ok, err = CombatBridge.SetBlocking(toggle)
+				local ok, err = pressBlockButton(press)
 				if ok then
 					TestState.SuccessCount += 1
 				else
 					TestState.ErrorCount += 1
 					if err and err ~= "" then
-						ParryAnalyzer.LastError = err
+						BlockFinder.LastError = err
 					end
 				end
-				toggle = not toggle
+				press = not press
 				if refreshGUI then
 					refreshGUI()
 				end
 				task.wait(0.06)
 			end
 
-			-- Pastikan blok dilepas setelah test selesai
 			pcall(function()
-				CombatBridge.SetBlocking(false)
+				pressBlockButton(false)
 			end)
 			TestState.Running = false
 			if refreshGUI then
@@ -518,8 +503,7 @@ task.spawn(function()
 
 		if UI.StateLabel then
 			if TestState.Running then
-				local rem = math.max(0, TestState.EndTime - os.clock())
-				UI.StateLabel.Text = string.format("TESTING %.1fs", rem)
+				UI.StateLabel.Text = string.format("TESTING %.1fs", math.max(0, TestState.EndTime - os.clock()))
 				UI.StateLabel.TextColor3 = Color3.fromRGB(251, 191, 36)
 			else
 				UI.StateLabel.Text = State.CurrentState
@@ -546,22 +530,21 @@ task.spawn(function()
 		if UI.AnalyzerLabel then
 			if TestState.Running or TestState.Attempts > 0 then
 				if TestState.ErrorCount > 0 and TestState.SuccessCount == 0 then
-					UI.AnalyzerLabel.Text = string.format("Test Err: %s", ParryAnalyzer.LastError ~= "" and ParryAnalyzer.LastError or "Gagal")
+					UI.AnalyzerLabel.Text = "Test Err: " .. (BlockFinder.LastError ~= "" and BlockFinder.LastError or "Gagal")
 					UI.AnalyzerLabel.TextColor3 = Color3.fromRGB(248, 113, 113)
 				else
-					UI.AnalyzerLabel.Text = string.format("Test OK:%d Err:%d (%s)", TestState.SuccessCount, TestState.ErrorCount, ParryAnalyzer.ActiveMethodName)
+					UI.AnalyzerLabel.Text = string.format("Test OK:%d Err:%d (%s)", TestState.SuccessCount, TestState.ErrorCount, BlockFinder.ActiveLabel)
 					UI.AnalyzerLabel.TextColor3 = Color3.fromRGB(74, 222, 128)
 				end
 			else
-				UI.AnalyzerLabel.Text = string.format("Hook: %s (%d)", ParryAnalyzer.ActiveMethodName, #ParryAnalyzer.Discovered)
+				UI.AnalyzerLabel.Text = string.format("Btn: %s (%d)", BlockFinder.ActiveLabel, #BlockFinder.Buttons)
 				UI.AnalyzerLabel.TextColor3 = Color3.fromRGB(56, 189, 248)
 			end
 		end
 
 		if UI.TestBtn then
 			if TestState.Running then
-				local rem = math.max(0, TestState.EndTime - os.clock())
-				UI.TestBtn.Text = string.format("TEST %.1fs", rem)
+				UI.TestBtn.Text = string.format("TEST %.1fs", math.max(0, TestState.EndTime - os.clock()))
 				UI.TestBtn.BackgroundColor3 = Color3.fromRGB(180, 83, 9)
 			else
 				UI.TestBtn.Text = "TEST 10s"
@@ -570,11 +553,9 @@ task.spawn(function()
 		end
 
 		if UI.MiniBadge then
-			if TestState.Running then
-				UI.MiniBadge.Text = string.format("TEST %.1fs", math.max(0, TestState.EndTime - os.clock()))
-			else
-				UI.MiniBadge.Text = State.CurrentState
-			end
+			UI.MiniBadge.Text = TestState.Running
+				and string.format("TEST %.1fs", math.max(0, TestState.EndTime - os.clock()))
+				or State.CurrentState
 		end
 
 		if UI.AutoBtn then
@@ -603,7 +584,6 @@ task.spawn(function()
 		end
 	end
 
-	-- Membuat frame bisa digeser/dipindahkan dengan mouse maupun sentuhan jari (mobile)
 	local function makeDraggable(dragHandle, targetFrame)
 		local dragging = false
 		local dragStartPos = Vector2.zero
@@ -618,7 +598,7 @@ task.spawn(function()
 		end)
 
 		UserInputService.InputChanged:Connect(function(input)
-			if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType.Touch) then
 				local delta = input.Position - dragStartPos
 				targetFrame.Position = UDim2.new(
 					startFramePos.X.Scale,
@@ -802,7 +782,6 @@ task.spawn(function()
 		minBtn.Parent = header
 		Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 6)
 
-		-- Aktifkan fitur geser/pindah GUI lewat header
 		makeDraggable(header, panel)
 
 		local body = Instance.new("ScrollingFrame")
@@ -877,7 +856,7 @@ task.spawn(function()
 		UI.AnalyzerLabel.Size = UDim2.new(1, -20, 0, 20)
 		UI.AnalyzerLabel.Position = UDim2.fromOffset(10, 52)
 		UI.AnalyzerLabel.BackgroundTransparency = 1
-		UI.AnalyzerLabel.Text = "Hook: Scanning..."
+		UI.AnalyzerLabel.Text = "Btn: Scanning..."
 		UI.AnalyzerLabel.TextColor3 = Color3.fromRGB(56, 189, 248)
 		UI.AnalyzerLabel.TextSize = 11
 		UI.AnalyzerLabel.Font = Enum.Font.GothamMedium
@@ -885,7 +864,6 @@ task.spawn(function()
 		UI.AnalyzerLabel.TextXAlignment = Enum.TextXAlignment.Left
 		UI.AnalyzerLabel.Parent = statusCard
 
-		-- Baris Tombol Parry, Circle, Scan, dan Test 10s
 		local row1 = Instance.new("Frame")
 		row1.LayoutOrder = 2
 		row1.Size = UDim2.new(1, 0, 0, 34)
@@ -954,7 +932,7 @@ task.spawn(function()
 		end)
 
 		scanBtn.MouseButton1Click:Connect(function()
-			scanParryTargets()
+			scanBlockButtons()
 			refreshGUI()
 		end)
 
@@ -1015,7 +993,7 @@ task.spawn(function()
 		releaseBlock()
 		table.clear(State.TargetsInZone)
 		State.CurrentState = "IDLE"
-		scanParryTargets()
+		scanBlockButtons()
 		refreshGUI()
 		CircleVisual.EnsurePart()
 		CircleVisual.SyncAppearance()
@@ -1044,7 +1022,7 @@ task.spawn(function()
 
 			CircleVisual.UpdateTransform(myRoot)
 			acc += dt
-			if acc < 0.05 then
+			if acc < 0.04 then
 				return
 			end
 			acc = 0
@@ -1061,7 +1039,7 @@ task.spawn(function()
 			local anyInZone = false
 			local anyAttack = false
 
-			for _, enemy in ipairs(collectEnemyCandidates(myChar)) do
+			for _, enemy in ipairs(collectOtherPlayers(myChar)) do
 				local d = enemy.root.Position - myRoot.Position
 				local inZone = (d.X * d.X + d.Y * d.Y + d.Z * d.Z) <= rSq
 				if inZone then
@@ -1069,11 +1047,11 @@ task.spawn(function()
 					anyInZone = true
 
 					if Config.AutoParryEnabled then
-						local hasAnim, sig = isAttackAnim(enemy.humanoid)
-						local hasSig = CombatBridge.IsExternalAttackSignal(enemy.model)
+						local hasAnim, animTag = detectM1M2Animation(enemy.humanoid)
+						local hasSig, sigTag = detectM1M2Signal(enemy.model)
 						if (hasAnim or hasSig) and isFacingUs(enemy.root, myRoot) then
 							anyAttack = true
-							triggerParry(enemy.id, sig or "CombatSignal")
+							triggerAutoParry(enemy.id, animTag or sigTag or "M1M2")
 						end
 					end
 				end
@@ -1103,7 +1081,7 @@ task.spawn(function()
 		end))
 	end
 
-	scanParryTargets()
+	scanBlockButtons()
 	pcall(buildUI)
 	startLoop()
 end)
