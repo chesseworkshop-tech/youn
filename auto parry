@@ -1,4 +1,4 @@
--- Advanced Auto Parry System (Stable Luau - Studio & Executor)
+-- Advanced Auto Parry System (Fixed Block Target + NPC/Player + Extended Attack Detection)
 
 task.spawn(function()
 	local Players = game:GetService("Players")
@@ -6,6 +6,7 @@ task.spawn(function()
 	local TweenService = game:GetService("TweenService")
 	local UserInputService = game:GetService("UserInputService")
 	local ReplicatedStorage = game:GetService("ReplicatedStorage")
+	local Workspace = game:GetService("Workspace")
 
 	local LocalPlayer = Players.LocalPlayer
 	if not LocalPlayer then
@@ -13,11 +14,9 @@ task.spawn(function()
 		LocalPlayer = Players.LocalPlayer
 	end
 	if not LocalPlayer then
-		warn("[AutoParry] LocalPlayer tidak tersedia (pastikan bukan di ServerScriptService).")
+		warn("[AutoParry] LocalPlayer tidak ditemukan.")
 		return
 	end
-
-	print("[AutoParry] Memulai script untuk:", LocalPlayer.Name)
 
 	local Config = {
 		AutoParryEnabled = true,
@@ -25,11 +24,20 @@ task.spawn(function()
 		DetectionRadius = 18,
 		ParryCooldown = 0.45,
 		ParryTiming = 0.06,
-		AttackHoldDuration = 0.30,
-		FacingDotThreshold = 0.45,
+		AttackHoldDuration = 0.35,
+		FacingDotThreshold = 0.35,
 		CircleColor = Color3.fromRGB(0, 210, 255),
 		CircleTransparency = 0.78,
-		Keywords = { "parry", "block", "deflect", "guard", "counter" },
+
+		-- Keyword tombol blok/parry (termasuk bahasa Indonesia "blok")
+		BlockKeywords = { "blok", "block", "parry", "deflect", "guard", "counter" },
+		IgnoreGuiNames = { "inputblocker", "blocker", "overlay", "hitbox" },
+
+		-- Keyword animasi / atribut serangan
+		AttackKeywords = {
+			"attack", "slash", "swing", "punch", "strike",
+			"hit", "kick", "combo", "light", "heavy", "tinju", "pukul", "m1", "m2"
+		},
 		KnownAttackAnimationIds = {},
 	}
 
@@ -65,12 +73,12 @@ task.spawn(function()
 		return nil
 	end
 
-	local function matchesKeyword(text)
-		if type(text) ~= "string" then
+	local function hasAnyKeyword(text, list)
+		if type(text) ~= "string" or text == "" then
 			return false
 		end
 		local lower = string.lower(text)
-		for _, kw in ipairs(Config.Keywords) do
+		for _, kw in ipairs(list) do
 			if string.find(lower, kw, 1, true) then
 				return true
 			end
@@ -87,11 +95,15 @@ task.spawn(function()
 				if desc:FindFirstAncestor("AdvancedAutoParryGUI") == nil
 					and (desc:IsA("ImageButton") or desc:IsA("TextButton")) then
 					local btnText = desc:IsA("TextButton") and desc.Text or ""
-					if matchesKeyword(desc.Name) or matchesKeyword(btnText) then
+					local isIgnored = hasAnyKeyword(desc.Name, Config.IgnoreGuiNames) or hasAnyKeyword(btnText, Config.IgnoreGuiNames)
+					local isBlockMatch = hasAnyKeyword(desc.Name, Config.BlockKeywords) or hasAnyKeyword(btnText, Config.BlockKeywords)
+
+					if isBlockMatch and not isIgnored then
+						local labelText = btnText ~= "" and (desc.Name .. "[" .. btnText .. "]") or desc.Name
 						table.insert(ParryAnalyzer.Discovered, {
 							kind = "GuiButton",
 							instance = desc,
-							label = "GUI:" .. desc.Name,
+							label = "GUI:" .. labelText,
 						})
 					end
 				end
@@ -105,13 +117,13 @@ task.spawn(function()
 
 		for _, root in ipairs(roots) do
 			for _, desc in ipairs(root:GetDescendants()) do
-				if desc:IsA("RemoteEvent") and matchesKeyword(desc.Name) then
+				if desc:IsA("RemoteEvent") and hasAnyKeyword(desc.Name, Config.BlockKeywords) then
 					table.insert(ParryAnalyzer.Discovered, {
 						kind = "RemoteEvent",
 						instance = desc,
 						label = "Remote:" .. desc.Name,
 					})
-				elseif desc:IsA("BindableEvent") and matchesKeyword(desc.Name) then
+				elseif desc:IsA("BindableEvent") and hasAnyKeyword(desc.Name, Config.BlockKeywords) then
 					table.insert(ParryAnalyzer.Discovered, {
 						kind = "BindableEvent",
 						instance = desc,
@@ -124,7 +136,7 @@ task.spawn(function()
 		if #ParryAnalyzer.Discovered > 0 then
 			ParryAnalyzer.ActiveMethodName = ParryAnalyzer.Discovered[1].label
 		else
-			ParryAnalyzer.ActiveMethodName = "AttrFallback"
+			ParryAnalyzer.ActiveMethodName = "NoneFound"
 		end
 		return #ParryAnalyzer.Discovered
 	end
@@ -154,7 +166,7 @@ task.spawn(function()
 	local CombatBridge = {}
 
 	function CombatBridge.SetBlocking(active)
-		if active and #ParryAnalyzer.Discovered == 0 then
+		if #ParryAnalyzer.Discovered == 0 then
 			scanParryTargets()
 		end
 		for _, item in ipairs(ParryAnalyzer.Discovered) do
@@ -184,9 +196,16 @@ task.spawn(function()
 	end
 
 	function CombatBridge.IsExternalAttackSignal(character)
-		for _, attrName in ipairs({ "IsAttacking", "Attacking", "Swing", "Swinging", "Attack" }) do
+		for _, attrName in ipairs({ "IsAttacking", "Attacking", "Swing", "Swinging", "Attack", "Blocking", "Punching" }) do
 			if character:GetAttribute(attrName) == true then
 				return true
+			end
+		end
+		for _, desc in ipairs(character:GetChildren()) do
+			if (desc:IsA("BoolValue") or desc:IsA("StringValue")) and hasAnyKeyword(desc.Name, Config.AttackKeywords) then
+				if desc:IsA("BoolValue") and desc.Value == true then
+					return true
+				end
 			end
 		end
 		return false
@@ -211,8 +230,8 @@ task.spawn(function()
 		table.clear(list)
 	end
 
-	local function getParts(player)
-		local char = player.Character
+	local function getMyParts()
+		local char = LocalPlayer.Character
 		if not char then
 			return nil, nil, nil
 		end
@@ -222,6 +241,49 @@ task.spawn(function()
 			return char, nil, nil
 		end
 		return char, hrp, hum
+	end
+
+	-- Mengambil kandidat musuh: semua Player lain + Model ber-Humanoid di Workspace (kecuali karakter sendiri)
+	local function collectEnemyCandidates(myChar)
+		local list = {}
+		local seenModels = {}
+
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr ~= LocalPlayer and plr.Character then
+				local c = plr.Character
+				local hrp = c:FindFirstChild("HumanoidRootPart")
+				local hum = c:FindFirstChildOfClass("Humanoid")
+				if hrp and hrp:IsA("BasePart") and hum and hum.Health > 0 then
+					seenModels[c] = true
+					table.insert(list, {
+						id = tostring(plr.UserId),
+						name = plr.DisplayName,
+						model = c,
+						root = hrp,
+						humanoid = hum,
+					})
+				end
+			end
+		end
+
+		for _, obj in ipairs(Workspace:GetDescendants()) do
+			if obj:IsA("Model") and obj ~= myChar and not seenModels[obj] then
+				local hum = obj:FindFirstChildOfClass("Humanoid")
+				local hrp = obj:FindFirstChild("HumanoidRootPart")
+				if hum and hum.Health > 0 and hrp and hrp:IsA("BasePart") then
+					seenModels[obj] = true
+					table.insert(list, {
+						id = obj:GetDebugId(),
+						name = obj.Name,
+						model = obj,
+						root = hrp,
+						humanoid = hum,
+					})
+				end
+			end
+		end
+
+		return list
 	end
 
 	local CircleVisual = {}
@@ -244,7 +306,7 @@ task.spawn(function()
 			p.Size = Vector3.new(0.12, Config.DetectionRadius * 2, Config.DetectionRadius * 2)
 			p.Color = Config.CircleColor
 			p.Transparency = Config.CircleVisible and Config.CircleTransparency or 1
-			p.Parent = workspace
+			p.Parent = Workspace
 			return p
 		end)
 		if ok then
@@ -293,13 +355,8 @@ task.spawn(function()
 						return true, track.Name .. "_" .. animId
 					end
 				end
-				local lower = string.lower(track.Name)
-				if string.find(lower, "attack", 1, true)
-					or string.find(lower, "slash", 1, true)
-					or string.find(lower, "swing", 1, true)
-					or string.find(lower, "punch", 1, true)
-					or string.find(lower, "strike", 1, true) then
-					return true, track.Name .. "_" .. tostring(track.Length)
+				if hasAnyKeyword(track.Name, Config.AttackKeywords) then
+					return true, track.Name .. "_" .. string.format("%.2f", track.Length)
 				end
 			end
 		end
@@ -327,7 +384,7 @@ task.spawn(function()
 		end
 	end
 
-	local function triggerParry(attacker, sig)
+	local function triggerParry(targetId, sig)
 		local now = os.clock()
 		if not Config.AutoParryEnabled then
 			return
@@ -335,8 +392,8 @@ task.spawn(function()
 		if (now - State.LastParryTime) < Config.ParryCooldown then
 			return
 		end
-		local key = tostring(attacker.UserId) .. ":" .. sig
-		if State.HandledAttacks[key] and (now - State.HandledAttacks[key]) < 0.75 then
+		local key = targetId .. ":" .. sig
+		if State.HandledAttacks[key] and (now - State.HandledAttacks[key]) < 0.65 then
 			return
 		end
 		State.HandledAttacks[key] = now
@@ -365,10 +422,10 @@ task.spawn(function()
 	local function refreshGUI()
 		local count = 0
 		local names = {}
-		for plr, active in pairs(State.TargetsInZone) do
-			if active then
+		for _, targetName in pairs(State.TargetsInZone) do
+			if targetName then
 				count += 1
-				table.insert(names, plr.DisplayName)
+				table.insert(names, targetName)
 			end
 		end
 
@@ -501,7 +558,6 @@ task.spawn(function()
 	local function buildUI()
 		local guiRoot = getGuiRoot()
 		if not guiRoot then
-			warn("[AutoParry] Tidak ada root GUI yang bisa dipakai.")
 			return
 		end
 
@@ -746,7 +802,6 @@ task.spawn(function()
 		end
 
 		refreshGUI()
-		print("[AutoParry] GUI berhasil dibuat di:", sg.Parent and sg.Parent:GetFullName() or "nil")
 	end
 
 	local function bindChar(char)
@@ -775,8 +830,8 @@ task.spawn(function()
 		local acc = 0
 
 		table.insert(State.Connections, RunService.Heartbeat:Connect(function(dt)
-			local _, myRoot, myHum = getParts(LocalPlayer)
-			if not myRoot or not myHum or myHum.Health <= 0 then
+			local myChar, myRoot, myHum = getMyParts()
+			if not myChar or not myRoot or not myHum or myHum.Health <= 0 then
 				releaseBlock()
 				return
 			end
@@ -795,28 +850,24 @@ task.spawn(function()
 				end
 			end
 
+			table.clear(State.TargetsInZone)
 			local rSq = Config.DetectionRadius * Config.DetectionRadius
 			local anyInZone = false
 			local anyAttack = false
 
-			for _, plr in ipairs(Players:GetPlayers()) do
-				if plr ~= LocalPlayer then
-					local oChar, oRoot, oHum = getParts(plr)
-					local inZone = false
-					if oChar and oRoot and oHum and oHum.Health > 0 then
-						local d = oRoot.Position - myRoot.Position
-						inZone = (d.X * d.X + d.Y * d.Y + d.Z * d.Z) <= rSq
-					end
-					State.TargetsInZone[plr] = inZone
-					if inZone then
-						anyInZone = true
-						if Config.AutoParryEnabled and oChar and oRoot and oHum then
-							local hasAnim, sig = isAttackAnim(oHum)
-							local hasSig = CombatBridge.IsExternalAttackSignal(oChar)
-							if (hasAnim or hasSig) and isFacingUs(oRoot, myRoot) then
-								anyAttack = true
-								triggerParry(plr, sig or "CombatSignal")
-							end
+			for _, enemy in ipairs(collectEnemyCandidates(myChar)) do
+				local d = enemy.root.Position - myRoot.Position
+				local inZone = (d.X * d.X + d.Y * d.Y + d.Z * d.Z) <= rSq
+				if inZone then
+					State.TargetsInZone[enemy.id] = enemy.name
+					anyInZone = true
+
+					if Config.AutoParryEnabled then
+						local hasAnim, sig = isAttackAnim(enemy.humanoid)
+						local hasSig = CombatBridge.IsExternalAttackSignal(enemy.model)
+						if (hasAnim or hasSig) and isFacingUs(enemy.root, myRoot) then
+							anyAttack = true
+							triggerParry(enemy.id, sig or "CombatSignal")
 						end
 					end
 				end
@@ -837,11 +888,6 @@ task.spawn(function()
 			refreshGUI()
 		end))
 
-		table.insert(State.Connections, Players.PlayerRemoving:Connect(function(plr)
-			State.TargetsInZone[plr] = nil
-			refreshGUI()
-		end))
-
 		if LocalPlayer.Character then
 			bindChar(LocalPlayer.Character)
 		end
@@ -852,9 +898,6 @@ task.spawn(function()
 	end
 
 	scanParryTargets()
-	local okUi, uiErr = pcall(buildUI)
-	if not okUi then
-		warn("[AutoParry] Error buildUI:", uiErr)
-	end
+	pcall(buildUI)
 	startLoop()
 end)
