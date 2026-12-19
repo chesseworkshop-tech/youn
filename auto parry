@@ -1,4 +1,4 @@
--- Advanced Auto Parry System (Fixed Block Target + NPC/Player + Extended Attack Detection)
+-- Advanced Auto Parry System (10s Block Test + Mini Mode + Draggable GUI)
 
 task.spawn(function()
 	local Players = game:GetService("Players")
@@ -29,11 +29,8 @@ task.spawn(function()
 		CircleColor = Color3.fromRGB(0, 210, 255),
 		CircleTransparency = 0.78,
 
-		-- Keyword tombol blok/parry (termasuk bahasa Indonesia "blok")
 		BlockKeywords = { "blok", "block", "parry", "deflect", "guard", "counter" },
 		IgnoreGuiNames = { "inputblocker", "blocker", "overlay", "hitbox" },
-
-		-- Keyword animasi / atribut serangan
 		AttackKeywords = {
 			"attack", "slash", "swing", "punch", "strike",
 			"hit", "kick", "combo", "light", "heavy", "tinju", "pukul", "m1", "m2"
@@ -51,6 +48,15 @@ task.spawn(function()
 	local ParryAnalyzer = {
 		Discovered = {},
 		ActiveMethodName = "None",
+		LastError = "",
+	}
+
+	local TestState = {
+		Running = false,
+		EndTime = 0,
+		Attempts = 0,
+		SuccessCount = 0,
+		ErrorCount = 0,
 	}
 
 	local function getGuiRoot()
@@ -142,7 +148,7 @@ task.spawn(function()
 	end
 
 	local function fireGuiButton(button, isPress)
-		pcall(function()
+		local ok, err = pcall(function()
 			if type(getconnections) == "function" then
 				if isPress then
 					for _, conn in ipairs(getconnections(button.MouseButton1Down)) do
@@ -161,38 +167,71 @@ task.spawn(function()
 				end
 			end
 		end)
+		return ok, err
 	end
 
 	local CombatBridge = {}
 
+	-- Mengembalikan: (anySuccess, errorMessage)
 	function CombatBridge.SetBlocking(active)
 		if #ParryAnalyzer.Discovered == 0 then
 			scanParryTargets()
 		end
+
+		local anySuccess = false
+		local lastErr = nil
+
 		for _, item in ipairs(ParryAnalyzer.Discovered) do
-			if item.kind == "GuiButton" and item.instance.Parent then
-				fireGuiButton(item.instance, active)
-				ParryAnalyzer.ActiveMethodName = item.label
+			if item.kind == "GuiButton" then
+				if item.instance and item.instance.Parent then
+					local ok, err = fireGuiButton(item.instance, active)
+					if ok then
+						anySuccess = true
+						ParryAnalyzer.ActiveMethodName = item.label
+					else
+						lastErr = tostring(err)
+					end
+				else
+					lastErr = "Tombol GUI terputus dari parent"
+				end
 			elseif item.kind == "RemoteEvent" and active then
-				pcall(function()
+				local ok, err = pcall(function()
 					item.instance:FireServer(true)
 					item.instance:FireServer()
 				end)
-				ParryAnalyzer.ActiveMethodName = item.label
+				if ok then
+					anySuccess = true
+					ParryAnalyzer.ActiveMethodName = item.label
+				else
+					lastErr = tostring(err)
+				end
 			elseif item.kind == "BindableEvent" and active then
-				pcall(function()
+				local ok, err = pcall(function()
 					item.instance:Fire(true)
 					item.instance:Fire()
 				end)
-				ParryAnalyzer.ActiveMethodName = item.label
+				if ok then
+					anySuccess = true
+					ParryAnalyzer.ActiveMethodName = item.label
+				else
+					lastErr = tostring(err)
+				end
 			end
 		end
+
 		local char = LocalPlayer.Character
 		if char then
 			pcall(function()
 				char:SetAttribute("AutoParryBlocking", active)
 			end)
 		end
+
+		if #ParryAnalyzer.Discovered == 0 then
+			lastErr = "Tidak ada target blok/parry ditemukan"
+		end
+
+		ParryAnalyzer.LastError = lastErr or ""
+		return anySuccess, lastErr
 	end
 
 	function CombatBridge.IsExternalAttackSignal(character)
@@ -243,7 +282,6 @@ task.spawn(function()
 		return char, hrp, hum
 	end
 
-	-- Mengambil kandidat musuh: semua Player lain + Model ber-Humanoid di Workspace (kecuali karakter sendiri)
 	local function collectEnemyCandidates(myChar)
 		local list = {}
 		local seenModels = {}
@@ -418,8 +456,57 @@ task.spawn(function()
 	end
 
 	local UI = {}
+	local refreshGUI = nil
 
-	local function refreshGUI()
+	-- Menjalankan test tekan blok secepatnya selama 10 detik untuk mengecek apakah blok bisa ditekan atau error
+	local function runTenSecondBlockTest()
+		if TestState.Running then
+			return
+		end
+		scanParryTargets()
+		TestState.Running = true
+		TestState.EndTime = os.clock() + 10
+		TestState.Attempts = 0
+		TestState.SuccessCount = 0
+		TestState.ErrorCount = 0
+		ParryAnalyzer.LastError = ""
+
+		if refreshGUI then
+			refreshGUI()
+		end
+
+		task.spawn(function()
+			local toggle = true
+			while TestState.Running and os.clock() < TestState.EndTime do
+				TestState.Attempts += 1
+				local ok, err = CombatBridge.SetBlocking(toggle)
+				if ok then
+					TestState.SuccessCount += 1
+				else
+					TestState.ErrorCount += 1
+					if err and err ~= "" then
+						ParryAnalyzer.LastError = err
+					end
+				end
+				toggle = not toggle
+				if refreshGUI then
+					refreshGUI()
+				end
+				task.wait(0.06)
+			end
+
+			-- Pastikan blok dilepas setelah test selesai
+			pcall(function()
+				CombatBridge.SetBlocking(false)
+			end)
+			TestState.Running = false
+			if refreshGUI then
+				refreshGUI()
+			end
+		end)
+	end
+
+	refreshGUI = function()
 		local count = 0
 		local names = {}
 		for _, targetName in pairs(State.TargetsInZone) do
@@ -430,46 +517,123 @@ task.spawn(function()
 		end
 
 		if UI.StateLabel then
-			UI.StateLabel.Text = State.CurrentState
-			if State.CurrentState == "PARRYING" then
-				UI.StateLabel.TextColor3 = Color3.fromRGB(34, 197, 94)
-			elseif State.CurrentState == "ATTACK DETECTED" then
-				UI.StateLabel.TextColor3 = Color3.fromRGB(248, 113, 113)
-			elseif State.CurrentState == "DETECTING" then
-				UI.StateLabel.TextColor3 = Color3.fromRGB(56, 189, 248)
+			if TestState.Running then
+				local rem = math.max(0, TestState.EndTime - os.clock())
+				UI.StateLabel.Text = string.format("TESTING %.1fs", rem)
+				UI.StateLabel.TextColor3 = Color3.fromRGB(251, 191, 36)
 			else
-				UI.StateLabel.TextColor3 = Color3.fromRGB(148, 163, 184)
+				UI.StateLabel.Text = State.CurrentState
+				if State.CurrentState == "PARRYING" then
+					UI.StateLabel.TextColor3 = Color3.fromRGB(34, 197, 94)
+				elseif State.CurrentState == "ATTACK DETECTED" then
+					UI.StateLabel.TextColor3 = Color3.fromRGB(248, 113, 113)
+				elseif State.CurrentState == "DETECTING" then
+					UI.StateLabel.TextColor3 = Color3.fromRGB(56, 189, 248)
+				else
+					UI.StateLabel.TextColor3 = Color3.fromRGB(148, 163, 184)
+				end
 			end
 		end
+
 		if UI.CountLabel then
 			UI.CountLabel.Text = "In Zone: " .. tostring(count)
 		end
+
 		if UI.TargetsLabel then
 			UI.TargetsLabel.Text = count > 0 and ("Targets: " .. table.concat(names, ", ")) or "Targets: None"
 		end
+
 		if UI.AnalyzerLabel then
-			UI.AnalyzerLabel.Text = string.format("Hook: %s (%d)", ParryAnalyzer.ActiveMethodName, #ParryAnalyzer.Discovered)
+			if TestState.Running or TestState.Attempts > 0 then
+				if TestState.ErrorCount > 0 and TestState.SuccessCount == 0 then
+					UI.AnalyzerLabel.Text = string.format("Test Err: %s", ParryAnalyzer.LastError ~= "" and ParryAnalyzer.LastError or "Gagal")
+					UI.AnalyzerLabel.TextColor3 = Color3.fromRGB(248, 113, 113)
+				else
+					UI.AnalyzerLabel.Text = string.format("Test OK:%d Err:%d (%s)", TestState.SuccessCount, TestState.ErrorCount, ParryAnalyzer.ActiveMethodName)
+					UI.AnalyzerLabel.TextColor3 = Color3.fromRGB(74, 222, 128)
+				end
+			else
+				UI.AnalyzerLabel.Text = string.format("Hook: %s (%d)", ParryAnalyzer.ActiveMethodName, #ParryAnalyzer.Discovered)
+				UI.AnalyzerLabel.TextColor3 = Color3.fromRGB(56, 189, 248)
+			end
 		end
+
+		if UI.TestBtn then
+			if TestState.Running then
+				local rem = math.max(0, TestState.EndTime - os.clock())
+				UI.TestBtn.Text = string.format("TEST %.1fs", rem)
+				UI.TestBtn.BackgroundColor3 = Color3.fromRGB(180, 83, 9)
+			else
+				UI.TestBtn.Text = "TEST 10s"
+				UI.TestBtn.BackgroundColor3 = Color3.fromRGB(22, 101, 52)
+			end
+		end
+
+		if UI.MiniBadge then
+			if TestState.Running then
+				UI.MiniBadge.Text = string.format("TEST %.1fs", math.max(0, TestState.EndTime - os.clock()))
+			else
+				UI.MiniBadge.Text = State.CurrentState
+			end
+		end
+
 		if UI.AutoBtn then
 			UI.AutoBtn.Text = Config.AutoParryEnabled and "PARRY: ON" or "PARRY: OFF"
 			UI.AutoBtn.BackgroundColor3 = Config.AutoParryEnabled and Color3.fromRGB(14, 116, 144) or Color3.fromRGB(30, 41, 59)
 		end
+
 		if UI.CircleBtn then
 			UI.CircleBtn.Text = Config.CircleVisible and "CIRCLE: ON" or "CIRCLE: OFF"
 			UI.CircleBtn.BackgroundColor3 = Config.CircleVisible and Color3.fromRGB(30, 64, 175) or Color3.fromRGB(30, 41, 59)
 		end
+
 		if UI.RadiusVal and UI.RadiusFill then
 			UI.RadiusVal.Text = tostring(math.round(Config.DetectionRadius)) .. " studs"
 			UI.RadiusFill.Size = UDim2.fromScale(math.clamp((Config.DetectionRadius - 5) / 45, 0, 1), 1)
 		end
+
 		if UI.CooldownVal and UI.CooldownFill then
 			UI.CooldownVal.Text = string.format("%.2fs", Config.ParryCooldown)
 			UI.CooldownFill.Size = UDim2.fromScale(math.clamp((Config.ParryCooldown - 0.1) / 1.9, 0, 1), 1)
 		end
+
 		if UI.TimingVal and UI.TimingFill then
 			UI.TimingVal.Text = string.format("%.2fs", Config.ParryTiming)
 			UI.TimingFill.Size = UDim2.fromScale(math.clamp(Config.ParryTiming / 0.5, 0, 1), 1)
 		end
+	end
+
+	-- Membuat frame bisa digeser/dipindahkan dengan mouse maupun sentuhan jari (mobile)
+	local function makeDraggable(dragHandle, targetFrame)
+		local dragging = false
+		local dragStartPos = Vector2.zero
+		local startFramePos = UDim2.new()
+
+		dragHandle.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+				dragging = true
+				dragStartPos = input.Position
+				startFramePos = targetFrame.Position
+			end
+		end)
+
+		UserInputService.InputChanged:Connect(function(input)
+			if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+				local delta = input.Position - dragStartPos
+				targetFrame.Position = UDim2.new(
+					startFramePos.X.Scale,
+					startFramePos.X.Offset + delta.X,
+					startFramePos.Y.Scale,
+					startFramePos.Y.Offset + delta.Y
+				)
+			end
+		end)
+
+		UserInputService.InputEnded:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+				dragging = false
+			end
+		end)
 	end
 
 	local function makeSlider(parent, order, titleText, minV, maxV, step, getter, setter, onChange)
@@ -573,10 +737,13 @@ task.spawn(function()
 		sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 		sg.Parent = guiRoot
 
+		local fullSize = UDim2.fromOffset(276, 445)
+		local miniSize = UDim2.fromOffset(172, 36)
+
 		local panel = Instance.new("Frame")
 		panel.Name = "MainPanel"
-		panel.Size = UDim2.fromOffset(276, 425)
-		panel.Position = UDim2.new(0, 12, 0.5, -212)
+		panel.Size = fullSize
+		panel.Position = UDim2.new(0, 12, 0.5, -222)
 		panel.BackgroundColor3 = Color3.fromRGB(11, 15, 25)
 		panel.BackgroundTransparency = 0.05
 		panel.BorderSizePixel = 0
@@ -594,37 +761,53 @@ task.spawn(function()
 		stroke.Parent = panel
 
 		local header = Instance.new("Frame")
-		header.Size = UDim2.new(1, 0, 0, 42)
+		header.Size = UDim2.new(1, 0, 0, 36)
 		header.BackgroundColor3 = Color3.fromRGB(15, 23, 42)
 		header.BorderSizePixel = 0
 		header.Parent = panel
 		Instance.new("UICorner", header).CornerRadius = UDim.new(0, 12)
 
 		local title = Instance.new("TextLabel")
-		title.Size = UDim2.new(1, -56, 1, 0)
-		title.Position = UDim2.fromOffset(12, 0)
+		title.Size = UDim2.new(1, -46, 1, 0)
+		title.Position = UDim2.fromOffset(10, 0)
 		title.BackgroundTransparency = 1
-		title.Text = "AUTO PARRY // MOBILE"
+		title.Text = "PARRY UI"
 		title.TextColor3 = Color3.fromRGB(248, 250, 252)
-		title.TextSize = 13
+		title.TextSize = 12
 		title.Font = Enum.Font.GothamBold
 		title.TextXAlignment = Enum.TextXAlignment.Left
 		title.Parent = header
 
+		local miniBadge = Instance.new("TextLabel")
+		miniBadge.Size = UDim2.new(0.45, 0, 1, 0)
+		miniBadge.Position = UDim2.new(0.42, 0, 0, 0)
+		miniBadge.BackgroundTransparency = 1
+		miniBadge.Visible = false
+		miniBadge.Text = "IDLE"
+		miniBadge.TextColor3 = Color3.fromRGB(56, 189, 248)
+		miniBadge.TextSize = 10
+		miniBadge.Font = Enum.Font.GothamBold
+		miniBadge.TextXAlignment = Enum.TextXAlignment.Right
+		miniBadge.Parent = header
+		UI.MiniBadge = miniBadge
+
 		local minBtn = Instance.new("TextButton")
-		minBtn.Size = UDim2.fromOffset(34, 28)
-		minBtn.Position = UDim2.new(1, -42, 0.5, -14)
+		minBtn.Size = UDim2.fromOffset(28, 24)
+		minBtn.Position = UDim2.new(1, -34, 0.5, -12)
 		minBtn.BackgroundColor3 = Color3.fromRGB(30, 41, 59)
 		minBtn.Text = "-"
 		minBtn.TextColor3 = Color3.fromRGB(226, 232, 240)
-		minBtn.TextSize = 16
+		minBtn.TextSize = 15
 		minBtn.Font = Enum.Font.GothamBold
 		minBtn.Parent = header
 		Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 6)
 
+		-- Aktifkan fitur geser/pindah GUI lewat header
+		makeDraggable(header, panel)
+
 		local body = Instance.new("ScrollingFrame")
-		body.Size = UDim2.new(1, -20, 1, -50)
-		body.Position = UDim2.fromOffset(10, 46)
+		body.Size = UDim2.new(1, -20, 1, -44)
+		body.Position = UDim2.fromOffset(10, 40)
 		body.BackgroundTransparency = 1
 		body.ScrollBarThickness = 4
 		body.CanvasSize = UDim2.fromOffset(0, 0)
@@ -640,9 +823,11 @@ task.spawn(function()
 		minBtn.MouseButton1Click:Connect(function()
 			mini = not mini
 			body.Visible = not mini
+			miniBadge.Visible = mini
+			title.Text = mini and "PARRY" or "PARRY UI"
 			minBtn.Text = mini and "+" or "-"
-			TweenService:Create(panel, TweenInfo.new(0.18), {
-				Size = mini and UDim2.fromOffset(276, 42) or UDim2.fromOffset(276, 425),
+			TweenService:Create(panel, TweenInfo.new(0.16), {
+				Size = mini and miniSize or fullSize,
 			}):Play()
 		end)
 
@@ -700,41 +885,58 @@ task.spawn(function()
 		UI.AnalyzerLabel.TextXAlignment = Enum.TextXAlignment.Left
 		UI.AnalyzerLabel.Parent = statusCard
 
-		local row = Instance.new("Frame")
-		row.LayoutOrder = 2
-		row.Size = UDim2.new(1, 0, 0, 36)
-		row.BackgroundTransparency = 1
-		row.Parent = body
+		-- Baris Tombol Parry, Circle, Scan, dan Test 10s
+		local row1 = Instance.new("Frame")
+		row1.LayoutOrder = 2
+		row1.Size = UDim2.new(1, 0, 0, 34)
+		row1.BackgroundTransparency = 1
+		row1.Parent = body
 
 		UI.AutoBtn = Instance.new("TextButton")
-		UI.AutoBtn.Size = UDim2.new(0.48, -3, 1, 0)
+		UI.AutoBtn.Size = UDim2.new(0.5, -3, 1, 0)
 		UI.AutoBtn.BackgroundColor3 = Color3.fromRGB(14, 116, 144)
 		UI.AutoBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
 		UI.AutoBtn.TextSize = 11
 		UI.AutoBtn.Font = Enum.Font.GothamBold
-		UI.AutoBtn.Parent = row
+		UI.AutoBtn.Parent = row1
 		Instance.new("UICorner", UI.AutoBtn).CornerRadius = UDim.new(0, 7)
 
 		UI.CircleBtn = Instance.new("TextButton")
-		UI.CircleBtn.Size = UDim2.new(0.26, -3, 1, 0)
-		UI.CircleBtn.Position = UDim2.new(0.48, 2, 0, 0)
+		UI.CircleBtn.Size = UDim2.new(0.5, -3, 1, 0)
+		UI.CircleBtn.Position = UDim2.new(0.5, 3, 0, 0)
 		UI.CircleBtn.BackgroundColor3 = Color3.fromRGB(30, 64, 175)
 		UI.CircleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-		UI.CircleBtn.TextSize = 10
+		UI.CircleBtn.TextSize = 11
 		UI.CircleBtn.Font = Enum.Font.GothamBold
-		UI.CircleBtn.Parent = row
+		UI.CircleBtn.Parent = row1
 		Instance.new("UICorner", UI.CircleBtn).CornerRadius = UDim.new(0, 7)
 
+		local row2 = Instance.new("Frame")
+		row2.LayoutOrder = 3
+		row2.Size = UDim2.new(1, 0, 0, 34)
+		row2.BackgroundTransparency = 1
+		row2.Parent = body
+
 		local scanBtn = Instance.new("TextButton")
-		scanBtn.Size = UDim2.new(0.26, -2, 1, 0)
-		scanBtn.Position = UDim2.new(0.74, 2, 0, 0)
+		scanBtn.Size = UDim2.new(0.38, -3, 1, 0)
 		scanBtn.BackgroundColor3 = Color3.fromRGB(51, 65, 85)
 		scanBtn.Text = "SCAN"
 		scanBtn.TextColor3 = Color3.fromRGB(248, 250, 252)
-		scanBtn.TextSize = 10
+		scanBtn.TextSize = 11
 		scanBtn.Font = Enum.Font.GothamBold
-		scanBtn.Parent = row
+		scanBtn.Parent = row2
 		Instance.new("UICorner", scanBtn).CornerRadius = UDim.new(0, 7)
+
+		UI.TestBtn = Instance.new("TextButton")
+		UI.TestBtn.Size = UDim2.new(0.62, -3, 1, 0)
+		UI.TestBtn.Position = UDim2.new(0.38, 3, 0, 0)
+		UI.TestBtn.BackgroundColor3 = Color3.fromRGB(22, 101, 52)
+		UI.TestBtn.Text = "TEST 10s"
+		UI.TestBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+		UI.TestBtn.TextSize = 11
+		UI.TestBtn.Font = Enum.Font.GothamBold
+		UI.TestBtn.Parent = row2
+		Instance.new("UICorner", UI.TestBtn).CornerRadius = UDim.new(0, 7)
 
 		UI.AutoBtn.MouseButton1Click:Connect(function()
 			Config.AutoParryEnabled = not Config.AutoParryEnabled
@@ -756,23 +958,27 @@ task.spawn(function()
 			refreshGUI()
 		end)
 
-		UI.RadiusVal, UI.RadiusFill = makeSlider(body, 3, "Detection Radius", 5, 50, 1,
+		UI.TestBtn.MouseButton1Click:Connect(function()
+			runTenSecondBlockTest()
+		end)
+
+		UI.RadiusVal, UI.RadiusFill = makeSlider(body, 4, "Detection Radius", 5, 50, 1,
 			function() return Config.DetectionRadius end,
 			function(v) Config.DetectionRadius = v end,
 			function() CircleVisual.SyncAppearance(); refreshGUI() end)
 
-		UI.CooldownVal, UI.CooldownFill = makeSlider(body, 4, "Parry Cooldown", 0.1, 2.0, 0.05,
+		UI.CooldownVal, UI.CooldownFill = makeSlider(body, 5, "Parry Cooldown", 0.1, 2.0, 0.05,
 			function() return Config.ParryCooldown end,
 			function(v) Config.ParryCooldown = v end,
 			refreshGUI)
 
-		UI.TimingVal, UI.TimingFill = makeSlider(body, 5, "Parry Timing", 0.0, 0.5, 0.02,
+		UI.TimingVal, UI.TimingFill = makeSlider(body, 6, "Parry Timing", 0.0, 0.5, 0.02,
 			function() return Config.ParryTiming end,
 			function(v) Config.ParryTiming = v end,
 			refreshGUI)
 
 		local colorRow = Instance.new("Frame")
-		colorRow.LayoutOrder = 6
+		colorRow.LayoutOrder = 7
 		colorRow.Size = UDim2.new(1, 0, 0, 28)
 		colorRow.BackgroundTransparency = 1
 		colorRow.Parent = body
